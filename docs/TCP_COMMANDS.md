@@ -672,6 +672,31 @@ is armed, every load leaves the inline RAM fast path and goes through
 `psx_read_*`, which is slower. `PSX_READ_WATCH` (the access recorder's read
 watch) uses the same hook and records the load PC too.
 
+## `ramsnap_*`: RAM copies at each game update (native only)
+
+A vblank-timed read (`read_ram`, `set_snapshot`) can land in the middle of
+a game update. Games with a variable time step write their `dt` once per
+update; `ramsnap` copies chosen RAM ranges at each store to such a word,
+before the store lands, so each record is the state between two updates.
+
+- `ramsnap_arm trigger="0x.." ranges="0xLO:0xHI,0xLO:0xHI" [cap=N]`: up to
+  8 ranges (`hi` exclusive), 64 KB in all. A 32-bit store to `trigger`
+  (any RAM mirror) takes one record. `cap` records are kept in a ring
+  (default and maximum: what fits in 96 MB, at most 65536). Re-arming
+  frees the previous ring; sequence numbers run on.
+- `ramsnap_disarm`: stops taking records; they stay readable.
+- `ramsnap_stats`: `armed`, `trigger`, `bytes` per record, `cap`,
+  `oldest_seq`, `next_seq`, `frame`, `ranges`.
+- `ramsnap_dump [since=N] [count=K]`: records from `since` on (default the
+  oldest), at most `count` (default 64, max 1024). Each has `seq`, `frame`
+  (host vblank count), `val` (the value stored to `trigger`), `old` (its
+  previous value) and `hex` (the ranges concatenated in arm order). The
+  reply gives `next_seq` for the next call and `lost`, the records the ring
+  overwrote before they were read.
+
+Cost: disarmed, one test per traced store; armed, one compare per store
+and the copy at each trigger.
+
 ## Rule when the server can't answer your question
 
 If an inspection need isn't covered by the existing commands, **do not fall back to printf or log files**. Instead:
@@ -724,9 +749,9 @@ between Play and TCP availability.
 
 ## Complete command index (generated)
 
-**418 commands registered** — 405 on the native server (`runtime/src/debug_server.c`), 61 on the Beetle server (`runtime/src/beetle_debug_server.c`).
+**422 commands registered** — 409 on the native server (`runtime/src/debug_server.c`), 61 on the Beetle server (`runtime/src/beetle_debug_server.c`).
 
-90 of 418 have prose above; **328 are index-only**. An index-only command still works — it just has no description here yet. Send it `{"cmd":"<name>"}` and read the reply, or find its `handle_*` function in the server source.
+90 of 422 have prose above; **332 are index-only**. An index-only command still works — it just has no description here yet. Send it `{"cmd":"<name>"}` and read the reply, or find its `handle_*` function in the server source.
 
 Regenerate with `python tools/gen_tcp_commands.py`; `--check` fails if this block has drifted from the code.
 
@@ -1015,6 +1040,10 @@ Regenerate with `python tools/gen_tcp_commands.py`; `--check` fails if this bloc
 | `ramread_dump` | ✓ |  |  |
 | `ramread_hist` | ✓ |  |  |
 | `ramread_stats` | ✓ |  |  |
+| `ramsnap_arm` | ✓ |  |  |
+| `ramsnap_disarm` | ✓ |  |  |
+| `ramsnap_dump` | ✓ |  |  |
+| `ramsnap_stats` | ✓ |  |  |
 | `read_frame_ram` | ✓ | ✓ | ✓ |
 | `read_ram` | ✓ | ✓ | ✓ |
 | `record_frame` | ✓ |  |  |
