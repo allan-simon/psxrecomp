@@ -293,6 +293,16 @@ if(BUILD_TESTING)
     target_include_directories(debug_server_policy_test PRIVATE include)
     target_compile_definitions(debug_server_policy_test PRIVATE PSX_NO_DEBUG_TOOLS=1)
     add_test(NAME debug_server_policy_test COMMAND debug_server_policy_test)
+    # Development/opted-in player (rings=1) and default player (rings=0) builds.
+    foreach(_rings 1 0)
+        add_executable(diagnostic_rings_policy_${_rings}_test tests/test_diagnostic_rings_policy.c
+            src/device_trace.c src/parity_trace.c src/guest_tty.c)
+        target_include_directories(diagnostic_rings_policy_${_rings}_test PRIVATE include)
+        target_compile_definitions(diagnostic_rings_policy_${_rings}_test PRIVATE
+            PSX_HAS_DIAGNOSTIC_RINGS=${_rings})
+        add_test(NAME diagnostic_rings_policy_${_rings}_test
+            COMMAND diagnostic_rings_policy_${_rings}_test)
+    endforeach()
     add_executable(debug_bulk_write_test tests/test_debug_bulk_write.c src/debug_bulk_write.c)
     target_include_directories(debug_bulk_write_test PRIVATE include)
     add_test(NAME debug_bulk_write_test COMMAND debug_bulk_write_test)
@@ -322,6 +332,7 @@ if(BUILD_TESTING)
     add_executable(disasm_test tests/test_disasm.cpp src/disasm_shim.cpp
         ../recompiler/src/mips_decoder.cpp)
     target_include_directories(disasm_test PRIVATE include ../recompiler/include)
+    target_link_libraries(disasm_test PRIVATE mips-recomp-core::core)
     add_test(NAME disasm_test COMMAND disasm_test)
     add_executable(local_mouse_policy_test
         tests/test_local_mouse_policy.cpp src/local_mouse_policy.cpp)

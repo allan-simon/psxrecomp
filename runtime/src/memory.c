@@ -9,6 +9,7 @@
  */
 
 #include "cpu_state.h"
+#include "psx_diagnostics_policy.h"
 #include "cdrom.h"
 #include "crash_trace.h"
 #include "dma.h"
@@ -1296,7 +1297,7 @@ uint32_t g_guest_last_store_addr = 0xFFFFFFFFu;
 uint32_t g_guest_last_store_val = 0;
 
 /* ---- Card protocol trace: tracks I_MASK bit 7 transitions ---- */
-#define IMASK_TRACE_CAP 4096
+#define IMASK_TRACE_CAP PSX_DIAGNOSTIC_RING_CAP(4096)
 typedef struct {
     uint32_t old_mask;
     uint32_t new_mask;
@@ -1317,19 +1318,22 @@ static void imask_trace_record(uint32_t old_val, uint32_t new_val, uint8_t width
     extern uint32_t g_debug_current_func_addr;
     extern uint32_t g_debug_last_store_pc;
     extern int psx_get_in_exception(void);
+    const int bit7_set = (!(old_val & 0x80) && (new_val & 0x80)) ? 1 : 0;
+    const int bit7_clear = ((old_val & 0x80) && !(new_val & 0x80)) ? 1 : 0;
+    if (bit7_set) imask_bit7_set_count++;
+    if (bit7_clear) imask_bit7_clear_count++;
+    imask_trace_count++;
+    if (!PSX_HAS_DIAGNOSTIC_RINGS) return;
     ImaskTraceEntry *e = &imask_trace[imask_trace_idx];
     e->old_mask   = old_val;
     e->new_mask   = new_val;
     e->caller     = g_debug_current_func_addr;
     e->store_pc   = g_debug_last_store_pc;
     e->width      = width;
-    e->bit7_set   = (!(old_val & 0x80) && (new_val & 0x80)) ? 1 : 0;
-    e->bit7_clear = ((old_val & 0x80) && !(new_val & 0x80)) ? 1 : 0;
+    e->bit7_set   = (uint8_t)bit7_set;
+    e->bit7_clear = (uint8_t)bit7_clear;
     e->in_exc     = (uint8_t)psx_get_in_exception();
-    if (e->bit7_set) imask_bit7_set_count++;
-    if (e->bit7_clear) imask_bit7_clear_count++;
     imask_trace_idx = (imask_trace_idx + 1) % IMASK_TRACE_CAP;
-    imask_trace_count++;
 }
 
 /* VBLANK-ack telemetry (Tomba 2 exception-reentry-storm diagnosis): counts how
@@ -1379,7 +1383,9 @@ extern void debug_server_trace_mmio_write(uint32_t addr, uint32_t val, uint8_t w
 extern void debug_server_trace_mmio_read(uint32_t addr, uint32_t val, uint8_t width);
 /* Targeted main-RAM read watch (debug_server.c). Flag gates the hot read path. */
 extern int  g_ram_read_watch_active;
-extern void debug_server_trace_ram_read_watch(uint32_t phys, uint32_t val);
+/* Called by the guest-load entry points psx_read_word/half/byte with the
+ * virtual address, so host peeks (psx_peek_*_untraced) are never reported. */
+extern void debug_server_trace_ram_read(uint32_t addr, uint32_t val, uint8_t width);
 extern void debug_server_trace_entryint_write(uint32_t phys, uint32_t old_val,
                                               uint32_t new_val, uint8_t width);
 extern CPUState *debug_cpu_ptr;
@@ -1992,11 +1998,19 @@ static uint32_t read_split(uint32_t addr, uint32_t width) {
 }
 
 static uint32_t psx_read_word_raw(uint32_t addr);
+static uint32_t psx_read_word_guest(uint32_t addr);
+/* Main-RAM read watch (debug): the flag is 0 in normal runs, so a guest
+ * load pays one predictable branch. */
+uint32_t psx_read_word(uint32_t addr) {
+    const uint32_t v = psx_read_word_guest(addr);
+    if (g_ram_read_watch_active) debug_server_trace_ram_read(addr, v, 4u);
+    return v;
+}
 /* data-shard capture feed (data_shards.c): record guest reads/writes while a
  * capture window is armed. Same exclusions as the lockstep hooks: never in
  * exception context (ISR work replays live), never under DMA (DMA writes
  * poison the window via ds_note_dma_write instead). */
-uint32_t psx_read_word(uint32_t addr) {
+static uint32_t psx_read_word_guest(uint32_t addr) {
     psx_memory_note_helper_width(addr, 0u, 4u);
     if (g_ls_mode == 2) return ls_read_hook(addr, 4, 0u);
     if (g_ds_recording && g_dma_exec_depth == 0 && !psx_get_in_exception())
@@ -2041,11 +2055,7 @@ static uint32_t psx_read_word_raw(uint32_t addr) {
      * fatal (frame 9705). Ignore writes, read as 0, count for telemetry. */
     if (addr >= 0xC0000000u) { g_kseg2_ignored_reads++; return 0; }
     if (access_is_split(addr, 4u)) {
-        const uint32_t v = read_split(addr, 4u);
-        /* A split word read stays one watched read, as below. */
-        if (g_ram_read_watch_active && psx_phys_addr(addr) < RAM_SIZE)
-            debug_server_trace_ram_read_watch(psx_phys_addr(addr), v);
-        return v;
+        return read_split(addr, 4u);
     }
 
     uint32_t phys = psx_phys_addr(addr);
@@ -2058,9 +2068,6 @@ static uint32_t psx_read_word_raw(uint32_t addr) {
          * issue millions of aligned main-RAM LWs per second. */
         uint32_t v;
         memcpy(&v, &ram[phys], sizeof(v));
-        /* Targeted main-RAM read watch (debug). Flag is 0 in normal runs, so the
-         * hot read path pays only a predictable branch. */
-        if (g_ram_read_watch_active) debug_server_trace_ram_read_watch(phys, v);
         return v;
     }
     {
@@ -2522,7 +2529,15 @@ static void psx_write_word_raw(uint32_t addr, uint32_t val) {
 }
 
 static uint16_t psx_read_half_raw(uint32_t addr);
+static uint16_t psx_read_half_guest(uint32_t addr);
+/* Main-RAM read watch (debug): the flag is 0 in normal runs, so a guest
+ * load pays one predictable branch. */
 uint16_t psx_read_half(uint32_t addr) {
+    const uint16_t v = psx_read_half_guest(addr);
+    if (g_ram_read_watch_active) debug_server_trace_ram_read(addr, v, 2u);
+    return v;
+}
+static uint16_t psx_read_half_guest(uint32_t addr) {
     psx_memory_note_helper_width(addr, 0u, 2u);
     if (g_ls_mode == 2) return (uint16_t)ls_read_hook(addr, 2, 0u);
     if (g_ds_recording && g_dma_exec_depth == 0 && !psx_get_in_exception())
@@ -2659,7 +2674,15 @@ static void psx_write_half_raw(uint32_t addr, uint16_t val) {
 }
 
 static uint8_t psx_read_byte_raw(uint32_t addr);
+static uint8_t psx_read_byte_guest(uint32_t addr);
+/* Main-RAM read watch (debug): the flag is 0 in normal runs, so a guest
+ * load pays one predictable branch. */
 uint8_t psx_read_byte(uint32_t addr) {
+    const uint8_t v = psx_read_byte_guest(addr);
+    if (g_ram_read_watch_active) debug_server_trace_ram_read(addr, v, 1u);
+    return v;
+}
+static uint8_t psx_read_byte_guest(uint32_t addr) {
     psx_memory_note_helper_width(addr, 0u, 1u);
     if (g_ls_mode == 2) return (uint8_t)ls_read_hook(addr, 1, 0u);
     if (g_ds_recording && g_dma_exec_depth == 0 && !psx_get_in_exception())
