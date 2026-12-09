@@ -12565,6 +12565,192 @@ static PSX_DEBUG_COLD void debug_server_trace_write_optional(uint32_t phys,
     }
 }
 
+/* ---- ramsnap: RAM copies taken when the guest writes a trigger word ----
+ * A game that steps its logic with a variable dt writes that dt once per
+ * update. Arming `ramsnap_arm trigger=<that word>` copies up to 8 ranges of
+ * RAM at each such store, before the store lands: one record per game
+ * update, in a consistent state (the end of the previous update), which a
+ * vblank-timed read cannot give. `val` keeps the stored value (the coming
+ * update's dt). Records go to a heap ring read with `ramsnap_dump since=`.
+ * Disarmed cost: one test per traced store. */
+#define RAMSNAP_MAX_RANGES 8
+#define RAMSNAP_MAX_BYTES  (64u * 1024u)
+#define RAMSNAP_BUDGET     (96u * 1024u * 1024u)
+typedef struct {
+    uint64_t seq;
+    uint64_t frame;
+    uint32_t val;
+    uint32_t old;
+} RamSnapMeta;
+static volatile int s_rs_armed = 0;
+static uint32_t     s_rs_trigger = 0;           /* physical, RAM mirror folded */
+static struct { uint32_t lo, len; } s_rs_ranges[RAMSNAP_MAX_RANGES];
+static int          s_rs_range_count = 0;
+static uint32_t     s_rs_bytes = 0;             /* bytes per record */
+static uint32_t     s_rs_cap = 0;               /* records in the ring */
+static uint8_t     *s_rs_buf = NULL;
+static RamSnapMeta *s_rs_meta = NULL;
+static uint64_t     s_rs_seq = 0;               /* records ever taken */
+static uint64_t     s_rs_floor = 0;             /* first seq of this arm */
+
+static uint32_t ramsnap_fold(uint32_t addr)
+{
+    uint32_t phys = addr & 0x1FFFFFFFu;
+    uint32_t live = psx_ram_live_bytes();
+    if (phys < 0x00800000u && live) phys %= live;
+    return phys;
+}
+
+static void ramsnap_take(uint32_t old_val, uint32_t new_val)
+{
+    uint32_t slot = (uint32_t)(s_rs_seq % s_rs_cap);
+    uint8_t *dst = s_rs_buf + (size_t)slot * s_rs_bytes;
+    for (int k = 0; k < s_rs_range_count; k++) {
+        uint32_t lo = s_rs_ranges[k].lo, len = s_rs_ranges[k].len;
+        for (uint32_t i = 0; i < len; i++)
+            *dst++ = psx_peek_byte_untraced(0x80000000u | (lo + i));
+    }
+    RamSnapMeta *m = &s_rs_meta[slot];
+    m->seq = s_rs_seq++;
+    m->frame = s_frame_count;
+    m->val = new_val;
+    m->old = old_val;
+}
+
+static void ramsnap_free(void)
+{
+    s_rs_armed = 0;
+    free(s_rs_buf);
+    free(s_rs_meta);
+    s_rs_buf = NULL;
+    s_rs_meta = NULL;
+    s_rs_cap = 0;
+}
+
+/* ramsnap_arm trigger="0x.." ranges="0xLO:0xHI,0xLO:0xHI" [cap=N]
+ * hi is exclusive. cap defaults to what fits in 96 MB, at most 65536. */
+static void handle_ramsnap_arm(int id, const char *json)
+{
+    char trig[32], list[512];
+    if (!json_get_str(json, "trigger", trig, sizeof(trig))) { send_err(id, "missing trigger"); return; }
+    if (!json_get_str(json, "ranges", list, sizeof(list))) { send_err(id, "missing ranges"); return; }
+    uint32_t live = psx_ram_live_bytes();
+    int n = 0;
+    uint32_t total = 0;
+    uint32_t lo_v[RAMSNAP_MAX_RANGES], len_v[RAMSNAP_MAX_RANGES];
+    for (char *p = list, *tok; (tok = strtok(p, ", ")) != NULL; p = NULL) {
+        char *colon = strchr(tok, ':');
+        if (!colon) { send_err(id, "range must be lo:hi"); return; }
+        *colon = 0;
+        uint32_t lo = ramsnap_fold((uint32_t)strtoul(tok, NULL, 0));
+        uint32_t hi_raw = (uint32_t)strtoul(colon + 1, NULL, 0);
+        uint32_t span = (hi_raw & 0x1FFFFFFFu) - ((uint32_t)strtoul(tok, NULL, 0) & 0x1FFFFFFFu);
+        if (n >= RAMSNAP_MAX_RANGES) { send_err(id, "at most 8 ranges"); return; }
+        if (span == 0 || span > RAMSNAP_MAX_BYTES || lo + span > live) {
+            send_err(id, "range empty, too large or outside RAM"); return;
+        }
+        lo_v[n] = lo; len_v[n] = span; n++;
+        total += span;
+    }
+    if (n == 0 || total > RAMSNAP_MAX_BYTES) { send_err(id, "need 1..8 ranges, 64 KB in all"); return; }
+    int cap = json_get_int(json, "cap", 0);
+    uint32_t fit = RAMSNAP_BUDGET / total;
+    if (fit > 65536u) fit = 65536u;
+    if (cap <= 0 || (uint32_t)cap > fit) cap = (int)fit;
+    ramsnap_free();
+    s_rs_buf = (uint8_t *)malloc((size_t)cap * total);
+    s_rs_meta = (RamSnapMeta *)calloc((size_t)cap, sizeof(RamSnapMeta));
+    if (!s_rs_buf || !s_rs_meta) { ramsnap_free(); send_err(id, "alloc failed"); return; }
+    for (int k = 0; k < n; k++) { s_rs_ranges[k].lo = lo_v[k]; s_rs_ranges[k].len = len_v[k]; }
+    s_rs_range_count = n;
+    s_rs_bytes = total;
+    s_rs_cap = (uint32_t)cap;
+    s_rs_trigger = ramsnap_fold(hex_to_u32(trig));
+    s_rs_floor = s_rs_seq;
+    s_rs_armed = 1;
+    send_fmt("{\"id\":%d,\"ok\":true,\"trigger\":\"0x%08X\",\"bytes\":%u,\"cap\":%u,\"next_seq\":%llu}",
+             id, s_rs_trigger, s_rs_bytes, s_rs_cap, (unsigned long long)s_rs_seq);
+}
+
+static void handle_ramsnap_disarm(int id, const char *json)
+{
+    (void)json;
+    s_rs_armed = 0;   /* records stay readable until the next arm */
+    send_fmt("{\"id\":%d,\"ok\":true,\"next_seq\":%llu}", id, (unsigned long long)s_rs_seq);
+}
+
+static uint64_t ramsnap_oldest(void)
+{
+    uint64_t ring = s_rs_seq > s_rs_cap ? s_rs_seq - s_rs_cap : 0;
+    return ring > s_rs_floor ? ring : s_rs_floor;
+}
+
+static void handle_ramsnap_stats(int id, const char *json)
+{
+    (void)json;
+    char out[1024];
+    int pos = snprintf(out, sizeof(out),
+        "{\"id\":%d,\"ok\":true,\"armed\":%d,\"trigger\":\"0x%08X\",\"bytes\":%u,\"cap\":%u,"
+        "\"oldest_seq\":%llu,\"next_seq\":%llu,\"frame\":%llu,\"ranges\":[",
+        id, s_rs_armed, s_rs_trigger, s_rs_bytes, s_rs_cap,
+        (unsigned long long)ramsnap_oldest(), (unsigned long long)s_rs_seq,
+        (unsigned long long)s_frame_count);
+    for (int k = 0; k < s_rs_range_count; k++)
+        pos += snprintf(out + pos, sizeof(out) - (size_t)pos, "%s[\"0x%08X\",%u]",
+                        k ? "," : "", 0x80000000u | s_rs_ranges[k].lo, s_rs_ranges[k].len);
+    snprintf(out + pos, sizeof(out) - (size_t)pos, "]}");
+    debug_server_send_line(out);
+}
+
+/* ramsnap_dump since=N [count=K]: records from seq N on (default: oldest),
+ * at most K (default 64, max 1024). Each record: seq, frame (host vblank),
+ * val (stored trigger value), old (its previous value), hex (the ranges
+ * concatenated in arm order). `next_seq` is the `since` of the next call;
+ * `lost` counts records that the ring overwrote before they were read. */
+static void handle_ramsnap_dump(int id, const char *json)
+{
+    if (!s_rs_buf) { send_err(id, "ramsnap not armed"); return; }
+    char buf[32];
+    uint64_t oldest = ramsnap_oldest();
+    uint64_t since = oldest;
+    if (json_get_str(json, "since", buf, sizeof(buf))) since = strtoull(buf, NULL, 0);
+    else { int s = json_get_int(json, "since", -1); if (s >= 0) since = (uint64_t)s; }
+    uint64_t lost = 0;
+    if (since < oldest) { lost = oldest - since; since = oldest; }
+    int count = json_get_int(json, "count", 64);
+    if (count < 1) count = 1;
+    if (count > 1024) count = 1024;
+    uint64_t end = s_rs_seq;
+    if (since > end) since = end;
+    if (end - since > (uint64_t)count) end = since + (uint64_t)count;
+    size_t per = (size_t)s_rs_bytes * 2 + 160;
+    size_t cap = 256 + per * (size_t)(end - since);
+    char *out = (char *)malloc(cap);
+    if (!out) { send_err(id, "alloc failed"); return; }
+    size_t pos = (size_t)snprintf(out, cap,
+        "{\"id\":%d,\"ok\":true,\"bytes\":%u,\"lost\":%llu,\"next_seq\":%llu,\"recs\":[",
+        id, s_rs_bytes, (unsigned long long)lost, (unsigned long long)end);
+    static const char H[] = "0123456789abcdef";
+    for (uint64_t q = since; q < end; q++) {
+        uint32_t slot = (uint32_t)(q % s_rs_cap);
+        const RamSnapMeta *m = &s_rs_meta[slot];
+        pos += (size_t)snprintf(out + pos, cap - pos,
+            "%s{\"seq\":%llu,\"frame\":%llu,\"val\":%u,\"old\":%u,\"hex\":\"",
+            q == since ? "" : ",", (unsigned long long)m->seq,
+            (unsigned long long)m->frame, m->val, m->old);
+        const uint8_t *src = s_rs_buf + (size_t)slot * s_rs_bytes;
+        for (uint32_t i = 0; i < s_rs_bytes; i++) {
+            out[pos++] = H[src[i] >> 4];
+            out[pos++] = H[src[i] & 0xF];
+        }
+        out[pos++] = '"';
+        out[pos++] = '}';
+    }
+    snprintf(out + pos, cap - pos, "]}");
+    debug_server_send_line(out);
+    free(out);
+}
+
 /* Multi-range check called from memory.c write paths.
  * Iterates up to 8 ranges; records if any match.
  * The always-on catch-all ring is recorded UNCONDITIONALLY first so
@@ -12575,6 +12761,8 @@ static void history_record_live_write(uint32_t phys, uint32_t old_val,
     /* Render passes are rolled back; keep them out of the live timeline's
      * fingerprints and write traces (docs/RENDER_PASSES.md). */
     if (g_psx_render_pass_active) return;
+    if (s_rs_armed && width == 4 && ramsnap_fold(phys) == s_rs_trigger)
+        ramsnap_take(old_val, new_val);
     if (s_fmv_quiet) {
         if (psx_fp_write_eligible(phys, psx_ram_live_bytes())) psx_fp_note_quiet(&s_fp);
         return;
@@ -18252,6 +18440,10 @@ static const CmdEntry s_commands[] = {
     { "ramread_stats",     handle_ramread_stats },
     { "ramread_dump",      handle_ramread_dump },
     { "ramread_hist",      handle_ramread_hist },
+    { "ramsnap_arm",       handle_ramsnap_arm },
+    { "ramsnap_disarm",    handle_ramsnap_disarm },
+    { "ramsnap_stats",     handle_ramsnap_stats },
+    { "ramsnap_dump",      handle_ramsnap_dump },
     { "cop0",              handle_cop0 },
     { "fn_entry_dump",     handle_fn_entry_dump },
     { "fn_entry_tail",     handle_fn_entry_tail },
